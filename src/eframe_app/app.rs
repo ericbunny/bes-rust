@@ -32,8 +32,8 @@ use super::selection::SelectionPoint;
 use super::{
     document::{BinaryDocument, ByteRange},
     frame::{
-        FrameEvent, FrameIndex, FrameRule, FrameStatus, FrameTask, parse_mask_pattern,
-        start_frame_analysis,
+        FrameEvent, FrameIndex, FrameRule, FrameStatus, FrameTask, SYNC_DETECT_SAMPLE,
+        SyncDetection, detect_sync, parse_mask_pattern, start_frame_analysis,
     },
     search::{SearchEvent, SearchTask, parse_hex_pattern, start_search},
     selection::{Selection, SelectionMode},
@@ -243,6 +243,7 @@ pub struct BesApp {
     search_results: Vec<u64>,
     search_progress: Option<(u64, u64)>,
     frame_sync_input: String,
+    frame_sync_candidates: Vec<SyncDetection>,
     frame_task: Option<FrameTask>,
     frames: Vec<FrameIndex>,
     frame_longest_len: u64,
@@ -302,6 +303,7 @@ impl BesApp {
             search_results: Vec::new(),
             search_progress: None,
             frame_sync_input: String::new(),
+            frame_sync_candidates: Vec::new(),
             frame_task: None,
             frames: Vec::new(),
             frame_longest_len: 0,
@@ -374,6 +376,7 @@ impl BesApp {
         self.search_input = view.search_input;
         self.search_results = view.search_results;
         self.frame_sync_input = view.frame_sync_input;
+        self.frame_sync_candidates.clear();
         self.frames = view.frames;
         self.frame_longest_len = view.frame_longest_len;
         self.frame_truncated = view.frame_truncated;
@@ -542,6 +545,47 @@ impl BesApp {
             ByteRange::new(0, document.len()),
         ));
         self.status = "正在切分帧…".to_owned();
+    }
+
+    #[doc = "从文件开头采样自动推断同步码，填回输入框并立即切分。"]
+    fn detect_frame_sync(&mut self) {
+        let Some(document) = self.document.as_ref() else {
+            self.status = "请先打开一个二进制文件".to_owned();
+            return;
+        };
+        let detected = match detect_sync(document, SYNC_DETECT_SAMPLE) {
+            Ok(detected) => detected,
+            Err(error) => {
+                self.frame_sync_candidates.clear();
+                self.status = format!("同步码检测失败：{error}");
+                return;
+            }
+        };
+        if detected.is_empty() {
+            self.frame_sync_candidates.clear();
+            self.status = "未检测到明显的同步码，请手动填写后切分".to_owned();
+            return;
+        }
+        let outer = detected[0].clone();
+        self.frame_sync_candidates = detected;
+        self.frame_sync_input = format_sync_code(&outer.bytes);
+        self.start_frame_analysis();
+        if self.frame_task.is_some() {
+            let summary = if self.frame_sync_candidates.len() > 1 {
+                format!(
+                    "检测到 {} 个同步码，已选外层 {}（命中 {} 次），内层候选在同步码输入框的下拉中",
+                    self.frame_sync_candidates.len(),
+                    self.frame_sync_input,
+                    outer.hits
+                )
+            } else {
+                format!(
+                    "检测到同步码 {}（采样命中 {} 次）",
+                    self.frame_sync_input, outer.hits
+                )
+            };
+            self.status = format!("{summary}，正在切分帧…");
+        }
     }
 
     #[doc = "轮询帧切分事件，累计帧索引并更新进度与状态。"]
@@ -906,13 +950,78 @@ impl BesApp {
                 .size(12.0)
                 .color(muted_text(ui)),
         );
+        let running = self.frame_task.is_some();
+        let mut picked: Option<String> = None;
+        // 有候选时在输入框右侧留出箭头位置，箭头叠放在输入框内部，控件高度仍由输入框决定
+        let arrow_width = 20.0;
+        let has_candidates = !self.frame_sync_candidates.is_empty();
+        let right_pad = if has_candidates { arrow_width + 2.0 } else { 4.0 };
         let sync = ui.add(
             egui::TextEdit::singleline(&mut self.frame_sync_input)
                 .desired_width(140.0)
+                .margin(egui::Margin {
+                    left: 4,
+                    right: right_pad as i8,
+                    top: 1,
+                    bottom: 1,
+                })
                 .hint_text("AA 55 ?? 01"),
         );
+        if has_candidates {
+            // 箭头落在输入框右侧的留白里：按钮内边距清零，ComboBox 只留三角图标本身
+            let center_y = sync.rect.center().y;
+            let arrow_rect = egui::Rect::from_min_max(
+                egui::pos2(sync.rect.right() - right_pad + 2.0, center_y - 7.0),
+                egui::pos2(sync.rect.right() - 4.0, center_y + 7.0),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(arrow_rect), |ui| {
+                ui.spacing_mut().button_padding = egui::Vec2::ZERO;
+                ui.spacing_mut().interact_size.y = arrow_rect.height();
+                ui.scope(|ui| {
+                    let widgets = &mut ui.visuals_mut().widgets;
+                    for state in [
+                        &mut widgets.inactive,
+                        &mut widgets.hovered,
+                        &mut widgets.active,
+                    ] {
+                        state.weak_bg_fill = egui::Color32::TRANSPARENT;
+                        state.bg_stroke = egui::Stroke::NONE;
+                    }
+                    ui.add_enabled_ui(!running, |ui| {
+                        egui::ComboBox::from_id_salt("frame_sync_candidates")
+                            .width(arrow_rect.width())
+                            .selected_text("")
+                            .show_ui(ui, |ui| {
+                                // 检测结果是外→内排列的，第一项即默认选用的外层帧头
+                                let current = self.frame_sync_input.clone();
+                                for candidate in &self.frame_sync_candidates {
+                                    let code = format_sync_code(&candidate.bytes);
+                                    let label = format!("{code}（{}）", candidate.hits);
+                                    if ui.selectable_label(current == code, label).clicked() {
+                                        picked = Some(code);
+                                    }
+                                }
+                            });
+                    });
+                });
+            });
+        }
         let submitted = sync.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        let running = self.frame_task.is_some();
+        if let Some(picked) = picked {
+            self.frame_sync_input = picked;
+            self.start_frame_analysis();
+        }
+        let detect_button = ui
+            .add_enabled(
+                !running && self.document.is_some(),
+                egui::Button::new("检测")
+                    .small()
+                    .corner_radius(4),
+            )
+            .on_hover_text("在文件开头、中间、结尾分散采样最多 8 MiB，自动推断同步码并立即切分");
+        if detect_button.clicked() {
+            self.detect_frame_sync();
+        }
         if ui
             .add_enabled(
                 !running,
@@ -1818,13 +1927,17 @@ fn frame_status_label(status: FrameStatus) -> &'static str {
 fn frame_summary(document: &BinaryDocument, frame: FrameIndex) -> String {
     let len = frame.len.min(8);
     match document.read(ByteRange::new(frame.start, len)) {
-        Ok(bytes) => bytes
-            .iter()
-            .map(|byte| format!("{byte:02X}"))
-            .collect::<Vec<_>>()
-            .join(" "),
+        Ok(bytes) => format_sync_code(&bytes),
         Err(_) => "读取失败".to_owned(),
     }
+}
+
+fn format_sync_code(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn selection_menu_position(
@@ -1935,6 +2048,7 @@ mod tests {
             search_results: Vec::new(),
             search_progress: None,
             frame_sync_input: String::new(),
+            frame_sync_candidates: Vec::new(),
             frame_task: None,
             frames: Vec::new(),
             frame_longest_len: 0,
@@ -2266,6 +2380,39 @@ mod tests {
             );
         }
         assert_eq!(app.toolbar_layout(), ToolbarLayout::WithFrameRules);
+    }
+
+    #[test]
+    fn detect_frame_sync_fills_input_and_starts_split() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let mut data = Vec::new();
+        for index in 0..40u32 {
+            data.extend_from_slice(&[0xAA, 0x55, index as u8]);
+            data.extend(
+                (0..96u32).map(|byte| (byte as u8).wrapping_mul(31).wrapping_add(index as u8)),
+            );
+        }
+        file.write_all(&data).unwrap();
+        file.flush().unwrap();
+        let document = Arc::new(BinaryDocument::open(file.path()).unwrap());
+        let mut app = test_app(document);
+
+        app.detect_frame_sync();
+
+        assert_eq!(app.frame_sync_input, "AA 55");
+        assert!(app.frame_task.is_some(), "检测成功后应立即开始切分");
+        assert_eq!(
+            app.frame_sync_candidates.len(),
+            1,
+            "只有一个候选时下拉里也只有一条：{:?}",
+            app.frame_sync_candidates
+        );
+        assert_eq!(app.frame_sync_candidates[0].bytes, [0xAA, 0x55]);
+        assert!(
+            app.status.contains("检测到同步码 AA 55"),
+            "状态栏未提示检测结果：{}",
+            app.status
+        );
     }
 
     #[test]

@@ -5,8 +5,8 @@ use eframe::egui::{
 };
 
 use super::{
-    ASCII_CELL_WIDTH, BesApp, DisplayMode, NavigationTarget, accent_text, muted_text, subtle_text,
-    ui_palette,
+    ASCII_CELL_WIDTH, BesApp, DisplayMode, GrayscaleCacheKey, NavigationTarget, accent_text,
+    muted_text, subtle_text, ui_palette,
 };
 use crate::eframe_app::{
     BinaryDocument, ByteRange, FrameIndex,
@@ -57,6 +57,10 @@ impl BesApp {
             self.bitmap_view(ui);
             return;
         }
+        if self.display_mode == DisplayMode::GrayscaleBitmap {
+            self.grayscale_bitmap_view(ui);
+            return;
+        }
         if self.display_mode == DisplayMode::VariableFrame {
             self.variable_frame_view(ui);
             return;
@@ -74,6 +78,7 @@ impl BesApp {
         let content_width = Self::AXIS_WIDTH
             + match display_mode {
                 DisplayMode::Bitmap => unreachable!(),
+                DisplayMode::GrayscaleBitmap => unreachable!(),
                 DisplayMode::FixedBitText => bytes_per_row as f32 * Self::BIT_TEXT_CELL_WIDTH,
                 DisplayMode::FixedHex => bytes_per_row as f32 * Self::BYTE_CELL_WIDTH,
                 DisplayMode::Character => bytes_per_row as f32 * ASCII_CELL_WIDTH,
@@ -109,6 +114,7 @@ impl BesApp {
                     );
                     match display_mode {
                         DisplayMode::Bitmap => unreachable!(),
+                        DisplayMode::GrayscaleBitmap => unreachable!(),
                         DisplayMode::VariableFrame => unreachable!(),
                         DisplayMode::FixedBitText => paint_text_cells(
                             ui,
@@ -430,6 +436,219 @@ impl BesApp {
                 document.len(),
             );
         });
+    }
+
+    #[doc = "灰度位图视图：按 bpp 采样原始数据生成灰度图，支持缩放和平移。"]
+    pub(super) fn grayscale_bitmap_view(&mut self, ui: &mut egui::Ui) {
+        let Some(document) = self.document.as_ref() else {
+            return;
+        };
+        let total_bits = document.len() as u128 * 8;
+        if total_bits == 0 {
+            return;
+        }
+
+        let bpp = self.grayscale.bits_per_pixel.value() as usize;
+        let pixels_per_row = self.grayscale.pixels_per_row.max(1);
+        let total_pixels = (total_bits / bpp as u128) as u64;
+        if total_pixels == 0 {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new("文件太小，无法按当前参数生成图像")
+                        .size(13.0)
+                        .color(subtle_text(ui)),
+                );
+            });
+            return;
+        }
+
+        let image_width = pixels_per_row as u64;
+        let image_height = total_pixels.div_ceil(image_width);
+        let mut zoom = self.grayscale.zoom.clamp(0.5, 64.0);
+        let mut pan_x = self.grayscale.pan_x;
+        let mut pan_y = self.grayscale.pan_y;
+
+        // 分配整个视口区域用于渲染
+        let available = ui.available_rect_before_wrap();
+        let (viewport_rect, response) = ui.allocate_exact_size(
+            available.size(),
+            Sense::drag() | Sense::hover(),
+        );
+
+        // 背景填充
+        let bg_color = ui.visuals().code_bg_color;
+        ui.painter().rect_filled(viewport_rect, 0.0, bg_color);
+
+        // ========== 滚轮缩放：以鼠标位置为锚点 ==========
+        if response.hovered() {
+            let wheel_delta = response.ctx.input(|i| i.smooth_scroll_delta.y);
+            if wheel_delta.abs() > 0.0 {
+                let factor = (1.0 - wheel_delta * 0.001).clamp(0.9, 1.11);
+                let old_zoom = zoom;
+                let new_zoom = (zoom * factor).clamp(0.5, 64.0);
+                if (new_zoom - old_zoom).abs() > 0.01 {
+                    zoom = new_zoom;
+                    if let Some(mouse_pos) = response.hover_pos() {
+                        let world_x =
+                            (mouse_pos.x - viewport_rect.left() - pan_x * old_zoom) / old_zoom;
+                        let world_y =
+                            (mouse_pos.y - viewport_rect.top() - pan_y * old_zoom) / old_zoom;
+                        pan_x = (mouse_pos.x - viewport_rect.left() - world_x * zoom) / zoom;
+                        pan_y = (mouse_pos.y - viewport_rect.top() - world_y * zoom) / zoom;
+                    }
+                }
+            }
+        }
+
+        // ========== 拖拽平移：左键/中键/右键 ==========
+        if response.dragged() {
+            let delta = response.drag_delta();
+            pan_x += delta.x / zoom;
+            pan_y += delta.y / zoom;
+        }
+
+        // ========== 快捷键 ==========
+        if response.hovered() && ui.input(|input| input.key_pressed(egui::Key::R)) {
+            pan_x = 0.0;
+            pan_y = 0.0;
+        }
+        if response.hovered() && ui.input(|input| input.key_pressed(egui::Key::F)) {
+            let fit_zoom = (viewport_rect.width() / image_width as f32)
+                .min(viewport_rect.height() / image_height as f32)
+                .clamp(0.5, 64.0);
+            zoom = fit_zoom;
+            pan_x = 0.0;
+            pan_y = 0.0;
+        }
+
+        // 写回状态
+        self.grayscale.zoom = zoom;
+        self.grayscale.pan_x = pan_x;
+        self.grayscale.pan_y = pan_y;
+
+        // ========== 计算可视像素范围 ==========
+        let viewport_width = viewport_rect.width();
+        let viewport_height = viewport_rect.height();
+        let visible_pixel_width = (viewport_width / zoom).ceil() as usize + 2;
+        let visible_pixel_height = (viewport_height / zoom).ceil() as usize + 2;
+
+        let start_col = (0.0 - pan_x).floor() as isize;
+        let start_row = (0.0 - pan_y).floor() as isize;
+        let end_col = start_col + visible_pixel_width as isize + 1;
+        let end_row = start_row + visible_pixel_height as isize + 1;
+
+        // 裁剪到有效范围
+        let start_col = start_col.max(0) as usize;
+        let start_row = start_row.max(0) as usize;
+        let end_col = end_col.min(image_width as isize) as usize;
+        let end_row = end_row.min(image_height as isize) as usize;
+
+        if start_col >= end_col || start_row >= end_row {
+            self.grayscale_cache = None;
+            self.draw_grayscale_info_overlay(ui, viewport_rect, image_width, image_height);
+            return;
+        }
+
+        let vis_w = end_col - start_col;
+        let vis_h = end_row - start_row;
+
+        // ========== 帧间缓存判断：参数没变就用 GPU 缩放，不重采样 ==========
+        let cache_key = GrayscaleCacheKey {
+            bits_per_pixel: self.grayscale.bits_per_pixel.value(),
+            pixels_per_row,
+            start_col,
+            start_row,
+            vis_w,
+            vis_h,
+        };
+
+        let need_resample = self.grayscale_cache != Some(cache_key)
+            || self.grayscale_texture.is_none();
+
+        if need_resample {
+            // 采样并生成灰度图
+            let levels = self.grayscale.bits_per_pixel.levels() as u32;
+            let max_val = (levels - 1).max(1);
+            let mut pixels = vec![Color32::BLACK; vis_w * vis_h];
+
+            for dy in 0..vis_h {
+                let row = start_row + dy;
+                for dx in 0..vis_w {
+                    let col = start_col + dx;
+                    let pixel_index = row as u128 * image_width as u128 + col as u128;
+                    let bit_offset = pixel_index * bpp as u128;
+                    let gray = sample_grayscale_bit(document, bit_offset, bpp, max_val);
+                    // 灰度反转：0 原始值 → 白纸；max 原始值 → 黑墨
+                    let gray = (255.0 * (1.0 - gray as f32 / 255.0)).round() as u8;
+                    pixels[dy * vis_w + dx] = Color32::from_gray(gray);
+                }
+            }
+
+            let image = egui::ColorImage::new([vis_w, vis_h], pixels);
+            if let Some(texture) = &mut self.grayscale_texture {
+                texture.set(image, egui::TextureOptions::NEAREST);
+            } else {
+                self.grayscale_texture = Some(ui.ctx().load_texture(
+                    "bes_grayscale_bitmap",
+                    image,
+                    egui::TextureOptions::NEAREST,
+                ));
+            }
+            self.grayscale_cache = Some(cache_key);
+        }
+
+        // ========== 渲染（GPU 缩放） ==========
+        let texture = self.grayscale_texture.as_ref().unwrap();
+        let draw_rect = Rect::from_min_size(
+            egui::pos2(
+                viewport_rect.left() + start_col as f32 * zoom + pan_x * zoom,
+                viewport_rect.top() + start_row as f32 * zoom + pan_y * zoom,
+            ),
+            Vec2::new(vis_w as f32 * zoom, vis_h as f32 * zoom),
+        );
+
+        ui.painter().image(
+            texture.id(),
+            draw_rect,
+            Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+
+        // 绘制状态覆盖层
+        self.draw_grayscale_info_overlay(ui, viewport_rect, image_width, image_height);
+    }
+
+    #[doc = "绘制灰度位图的状态信息覆盖层。"]
+    fn draw_grayscale_info_overlay(
+        &self,
+        ui: &mut egui::Ui,
+        viewport: Rect,
+        image_width: u64,
+        image_height: u64,
+    ) {
+        let info = format!(
+            "{} × {} px  |  {:.1}×  |  滚轮缩放  |  拖拽平移  |  R 重置  |  F 适配视口",
+            image_width, image_height, self.grayscale.zoom
+        );
+        let font_id = FontId::monospace(11.0);
+        let fallback = ui.visuals().text_color();
+        let galley = ui.painter().layout_no_wrap(info, font_id, Color32::TRANSPARENT);
+        let padding = egui::Margin::symmetric(8, 4);
+        let info_size = galley.size() + Vec2::new(
+            padding.left as f32 + padding.right as f32,
+            padding.top as f32 + padding.bottom as f32,
+        );
+        let info_rect = Rect::from_min_size(
+            viewport.right_bottom() - Vec2::new(info_size.x + 8.0, info_size.y + 8.0),
+            info_size,
+        );
+        ui.painter()
+            .rect_filled(info_rect, 4.0, Color32::from_rgba_unmultiplied(0, 0, 0, 180));
+        ui.painter().galley(
+            info_rect.min + Vec2::new(padding.left as f32, padding.top as f32),
+            galley,
+            fallback,
+        );
     }
 }
 
@@ -849,4 +1068,58 @@ pub(super) fn frame_click_offset(
 #[doc = "返回把指定帧滚动到视口顶部所需的垂直滚动偏移。"]
 pub(super) fn frame_scroll_offset(index: usize, row_height: f32, row_spacing: f32) -> f32 {
     index as f32 * (row_height + row_spacing)
+}
+
+#[doc = "从文档指定 bit 偏移处采样 bpp 位，映射到 0-255 灰度值。"]
+fn sample_grayscale_bit(
+    document: &BinaryDocument,
+    bit_offset: u128,
+    bpp: usize,
+    max_val: u32,
+) -> u8 {
+    let byte_start = (bit_offset / 8) as u64;
+    let bit_in_byte = (bit_offset % 8) as usize;
+    let bit_end = bit_offset + bpp as u128;
+    let byte_end = ((bit_end + 7) / 8) as u64;
+    let doc_len = document.len();
+    if byte_start >= doc_len {
+        return 0;
+    }
+    let byte_end = byte_end.min(doc_len);
+    let Ok(data) = document.read(ByteRange::new(byte_start, byte_end - byte_start)) else {
+        return 0;
+    };
+    let mut value: u32 = 0;
+    let mut collected = 0usize;
+    let mut data_idx = 0usize;
+    let mut current_byte = data.first().copied().unwrap_or(0);
+    // 跳过起始 bit_in_byte 位（高位在前）
+    current_byte &= 0xFF >> bit_in_byte;
+    let mut remaining_bits_in_byte = 8 - bit_in_byte;
+    while collected < bpp {
+        if remaining_bits_in_byte == 0 {
+            data_idx += 1;
+            if data_idx >= data.len() {
+                break;
+            }
+            current_byte = data[data_idx];
+            remaining_bits_in_byte = 8;
+        }
+        let take = (bpp - collected).min(remaining_bits_in_byte);
+        // 从高位取 take 位
+        let mask = ((1u32 << take) - 1) << (remaining_bits_in_byte - take);
+        let bits = (current_byte as u32 & mask) >> (remaining_bits_in_byte - take);
+        value = (value << take) | bits;
+        collected += take;
+        remaining_bits_in_byte -= take;
+    }
+    if collected == 0 {
+        return 0;
+    }
+    // 映射到 0-255
+    if max_val == 0 || value == 0 {
+        return 0;
+    }
+    let normalized = (value as f32 / max_val as f32).clamp(0.0, 1.0);
+    (normalized * 255.0).round() as u8
 }

@@ -44,6 +44,7 @@ const ASCII_CELL_WIDTH: f32 = 8.5;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DisplayMode {
     Bitmap,
+    GrayscaleBitmap,
     FixedBitText,
     FixedHex,
     Character,
@@ -52,8 +53,9 @@ enum DisplayMode {
 }
 
 impl DisplayMode {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Bitmap,
+        Self::GrayscaleBitmap,
         Self::FixedBitText,
         Self::FixedHex,
         Self::Character,
@@ -65,11 +67,72 @@ impl DisplayMode {
     const fn label(self) -> &'static str {
         match self {
             Self::Bitmap => "比特位图",
+            Self::GrayscaleBitmap => "灰度位图",
             Self::FixedBitText => "等长帧比特字符",
             Self::FixedHex => "等长帧十六进制",
             Self::Character => "字符方式",
             Self::HexCharacterMapping => "十六进制字符对应",
             Self::VariableFrame => "不定帧长",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct BitsPerPixel {
+    value: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GrayscaleCacheKey {
+    bits_per_pixel: u32,
+    pixels_per_row: usize,
+    start_col: usize,
+    start_row: usize,
+    vis_w: usize,
+    vis_h: usize,
+}
+
+impl BitsPerPixel {
+    const PRESETS: [u32; 11] = [1, 2, 4, 8, 10, 12, 16, 24, 32, 48, 64];
+
+    const ONE: Self = Self { value: 1 };
+    const TWO: Self = Self { value: 2 };
+    const FOUR: Self = Self { value: 4 };
+    const EIGHT: Self = Self { value: 8 };
+
+    fn new(value: u32) -> Self {
+        Self {
+            value: value.clamp(1, 64),
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self.value {
+            1 => "1 bit",
+            2 => "2 bit",
+            4 => "4 bit",
+            8 => "8 bit",
+            10 => "10 bit",
+            12 => "12 bit",
+            16 => "16 bit",
+            24 => "24 bit",
+            32 => "32 bit",
+            48 => "48 bit",
+            64 => "64 bit",
+            _ => "自定义",
+        }
+    }
+
+    const fn value(self) -> u32 {
+        self.value
+    }
+
+    const fn levels(self) -> u32 {
+        // 64 位时 2^64 溢出 u32，需安全计算
+        if self.value >= 32 {
+            u32::MAX
+        } else {
+            1u32 << self.value
         }
     }
 }
@@ -166,6 +229,27 @@ struct OpenDocument {
     view: DocumentViewState,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct GrayscaleViewState {
+    bits_per_pixel: BitsPerPixel,
+    pixels_per_row: usize,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+}
+
+impl Default for GrayscaleViewState {
+    fn default() -> Self {
+        Self {
+            bits_per_pixel: BitsPerPixel::EIGHT,
+            pixels_per_row: 512,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        }
+    }
+}
+
 struct DocumentViewState {
     display_mode: DisplayMode,
     vertical_axis_mode: VerticalAxisMode,
@@ -183,6 +267,7 @@ struct DocumentViewState {
     frames: Vec<FrameIndex>,
     frame_longest_len: u64,
     frame_truncated: bool,
+    grayscale: GrayscaleViewState,
 }
 
 impl DocumentViewState {
@@ -204,6 +289,7 @@ impl DocumentViewState {
             frames: Vec::new(),
             frame_longest_len: 0,
             frame_truncated: false,
+            grayscale: GrayscaleViewState::default(),
         }
     }
 }
@@ -219,6 +305,8 @@ pub struct BesApp {
     next_document_id: u64,
     document: Option<Arc<BinaryDocument>>,
     bitmap_texture: Option<egui::TextureHandle>,
+    grayscale_texture: Option<egui::TextureHandle>,
+    grayscale_cache: Option<GrayscaleCacheKey>,
     display_mode: DisplayMode,
     vertical_axis_mode: VerticalAxisMode,
     selection_mode: SelectionMode,
@@ -254,6 +342,7 @@ pub struct BesApp {
     export_progress: Option<(u64, u64)>,
     export_report: Option<ExportReport>,
     status: String,
+    grayscale: GrayscaleViewState,
 }
 
 impl BesApp {
@@ -279,6 +368,8 @@ impl BesApp {
             next_document_id: 0,
             document: None,
             bitmap_texture: None,
+            grayscale_texture: None,
+            grayscale_cache: None,
             display_mode: DisplayMode::HexCharacterMapping,
             vertical_axis_mode: VerticalAxisMode::FrameNumber,
             selection_mode: SelectionMode::Continuous,
@@ -314,6 +405,7 @@ impl BesApp {
             export_progress: None,
             export_report: None,
             status: "请打开一个二进制文件或拖拽文件到此处".to_owned(),
+            grayscale: GrayscaleViewState::default(),
         }
     }
 
@@ -380,12 +472,15 @@ impl BesApp {
         self.frames = view.frames;
         self.frame_longest_len = view.frame_longest_len;
         self.frame_truncated = view.frame_truncated;
+        self.grayscale = view.grayscale;
         self.pending_navigation = None;
         self.curve_cache = None;
         self.search_progress = None;
         self.frame_progress = None;
         self.pending_frame_scroll = None;
         self.bitmap_texture = None;
+        self.grayscale_texture = None;
+        self.grayscale_cache = None;
         self.status = format!("已打开 {}（{} 字节）", path.display(), len);
     }
 
@@ -406,6 +501,8 @@ impl BesApp {
             self.selection = None;
             self.curve_cache = None;
             self.bitmap_texture = None;
+            self.grayscale_texture = None;
+            self.grayscale_cache = None;
             self.search_results.clear();
             self.frames.clear();
             self.status = "请打开一个二进制文件或拖拽文件到此处".to_owned();
@@ -448,6 +545,7 @@ impl BesApp {
             frames: std::mem::take(&mut self.frames),
             frame_longest_len: self.frame_longest_len,
             frame_truncated: self.frame_truncated,
+            grayscale: self.grayscale,
         };
     }
 
@@ -723,6 +821,83 @@ impl BesApp {
                 self.on_display_mode_changed();
             }
         });
+        // 灰度位图特有配置
+        if self.display_mode == DisplayMode::GrayscaleBitmap {
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("灰度参数")
+                        .size(12.0)
+                        .color(muted_text(ui)),
+                );
+                ui.label(
+                    RichText::new("位深")
+                        .size(12.0)
+                        .color(muted_text(ui)),
+                );
+                egui::ComboBox::from_id_salt("grayscale_bpp")
+                    .selected_text(self.grayscale.bits_per_pixel.label())
+                    .show_ui(ui, |ui| {
+                        for &preset in BitsPerPixel::PRESETS.iter() {
+                            ui.selectable_value(
+                                &mut self.grayscale.bits_per_pixel,
+                                BitsPerPixel::new(preset),
+                                format!("{} bit", preset),
+                            );
+                        }
+                    });
+                ui.add(
+                    egui::DragValue::new(&mut self.grayscale.bits_per_pixel.value)
+                        .range(1u32..=64)
+                        .speed(0.05),
+                );
+                ui.label(
+                    RichText::new("bit/像素")
+                        .size(12.0)
+                        .color(muted_text(ui)),
+                );
+                ui.label(
+                    RichText::new("像素宽")
+                        .size(12.0)
+                        .color(muted_text(ui)),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut self.grayscale.pixels_per_row)
+                        .range(1..=65536)
+                        .speed(1.0),
+                );
+                ui.label(
+                    RichText::new("px/行")
+                        .size(12.0)
+                        .color(muted_text(ui)),
+                );
+                ui.separator();
+                ui.label(
+                    RichText::new("缩放")
+                        .size(12.0)
+                        .color(muted_text(ui)),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut self.grayscale.zoom)
+                        .range(0.5..=64.0)
+                        .speed(0.1)
+                        .prefix(""),
+                );
+                if ui
+                    .add(
+                        egui::Button::new("重置视图")
+                            .small()
+                            .corner_radius(4),
+                    )
+                    .clicked()
+                {
+                    self.grayscale.pan_x = 0.0;
+                    self.grayscale.pan_y = 0.0;
+                }
+            });
+        }
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(8.0);
@@ -1985,7 +2160,8 @@ mod tests {
     use eframe::egui;
 
     use super::{
-        AppTheme, BesApp, BinaryDocument, CurveSeries, DisplayMode, DocumentViewState, FrameIndex,
+        AppTheme, BesApp, BinaryDocument, CurveSeries, DisplayMode, DocumentViewState,
+        FrameIndex, GrayscaleViewState,
         FrameStatus, NavigationTarget, OpenDocument, PlotRenderer, Selection, SelectionMode, SelectionPoint,
         VerticalAxisMode, ToolbarLayout, WorkspaceTab, configure_visuals, curve_actions_enabled,
         default_dock_state,
@@ -2024,6 +2200,8 @@ mod tests {
             next_document_id: 1,
             document: Some(document),
             bitmap_texture: None,
+            grayscale_texture: None,
+            grayscale_cache: None,
             display_mode: DisplayMode::HexCharacterMapping,
             vertical_axis_mode: VerticalAxisMode::FrameNumber,
             selection_mode: SelectionMode::Continuous,
@@ -2059,6 +2237,7 @@ mod tests {
             export_progress: None,
             export_report: None,
             status: String::new(),
+            grayscale: GrayscaleViewState::default(),
         }
     }
 
@@ -2626,6 +2805,7 @@ mod tests {
             DisplayMode::ALL.map(DisplayMode::label),
             [
                 "比特位图",
+                "灰度位图",
                 "等长帧比特字符",
                 "等长帧十六进制",
                 "字符方式",

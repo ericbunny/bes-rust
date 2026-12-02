@@ -95,9 +95,6 @@ struct GrayscaleCacheKey {
 impl BitsPerPixel {
     const PRESETS: [u32; 11] = [1, 2, 4, 8, 10, 12, 16, 24, 32, 48, 64];
 
-    const ONE: Self = Self { value: 1 };
-    const TWO: Self = Self { value: 2 };
-    const FOUR: Self = Self { value: 4 };
     const EIGHT: Self = Self { value: 8 };
 
     fn new(value: u32) -> Self {

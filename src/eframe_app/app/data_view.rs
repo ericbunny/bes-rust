@@ -15,6 +15,9 @@ use crate::eframe_app::{
 
 const MAX_VIRTUAL_SCROLL_ROWS: usize = 1_000_000;
 
+/// 灰度位图降采样时，每个方向在块内最多取的样本数。
+const GRAYSCALE_BLOCK_SAMPLES: usize = 2;
+
 impl BesApp {
     #[doc = "按当前显示模式绘制可滚动的二进制数据视图。"]
     pub(super) fn hex_view(&mut self, ui: &mut egui::Ui) {
@@ -464,20 +467,29 @@ impl BesApp {
 
         let image_width = pixels_per_row as u64;
         let image_height = total_pixels.div_ceil(image_width);
-        let mut zoom = self.grayscale.zoom.clamp(0.5, 64.0);
+
+        // 视口取整个面板：停靠区把标签内容放进滚动容器，available_rect 会停在上一帧的
+        // 内容尺寸上，用它会让视图缩成一小块、图像被画到面板之外。
+        let viewport_rect = ui.max_rect().intersect(ui.clip_rect());
+        if viewport_rect.width() <= 1.0 || viewport_rect.height() <= 1.0 {
+            return;
+        }
+        let response = ui.allocate_rect(viewport_rect, Sense::drag() | Sense::hover());
+
+        // 缩放下限随图像尺寸变化：整幅图刚好放进视口时即为最小倍率
+        let fit_zoom = grayscale_fit_zoom(viewport_rect.size(), image_width, image_height);
+        let min_zoom = fit_zoom.min(0.5);
+        let mut zoom = self.grayscale.zoom.clamp(min_zoom, 64.0);
         let mut pan_x = self.grayscale.pan_x;
         let mut pan_y = self.grayscale.pan_y;
-
-        // 分配整个视口区域用于渲染
-        let available = ui.available_rect_before_wrap();
-        let (viewport_rect, response) = ui.allocate_exact_size(
-            available.size(),
-            Sense::drag() | Sense::hover(),
-        );
+        // 只有视图内的操作（滚轮/快捷键/全图）才回写缩放
+        let mut zoom_changed_by_view = false;
 
         // 背景填充
         let bg_color = ui.visuals().code_bg_color;
-        ui.painter().rect_filled(viewport_rect, 0.0, bg_color);
+        ui.painter()
+            .with_clip_rect(viewport_rect)
+            .rect_filled(viewport_rect, 0.0, bg_color);
 
         // ========== 滚轮缩放：以鼠标位置为锚点 ==========
         if response.hovered() {
@@ -485,9 +497,10 @@ impl BesApp {
             if wheel_delta.abs() > 0.0 {
                 let factor = (1.0 - wheel_delta * 0.001).clamp(0.9, 1.11);
                 let old_zoom = zoom;
-                let new_zoom = (zoom * factor).clamp(0.5, 64.0);
+                let new_zoom = (zoom * factor).clamp(min_zoom, 64.0);
                 if (new_zoom - old_zoom).abs() > 0.01 {
                     zoom = new_zoom;
+                    zoom_changed_by_view = true;
                     if let Some(mouse_pos) = response.hover_pos() {
                         let world_x =
                             (mouse_pos.x - viewport_rect.left() - pan_x * old_zoom) / old_zoom;
@@ -513,16 +526,29 @@ impl BesApp {
             pan_y = 0.0;
         }
         if response.hovered() && ui.input(|input| input.key_pressed(egui::Key::F)) {
-            let fit_zoom = (viewport_rect.width() / image_width as f32)
-                .min(viewport_rect.height() / image_height as f32)
-                .clamp(0.5, 64.0);
             zoom = fit_zoom;
+            zoom_changed_by_view = true;
+            pan_x = 0.0;
+            pan_y = 0.0;
+        }
+        // 工具栏“全图”按钮的请求与本帧快捷键等价
+        if std::mem::take(&mut self.grayscale.fit_requested) {
+            zoom = fit_zoom;
+            zoom_changed_by_view = true;
             pan_x = 0.0;
             pan_y = 0.0;
         }
 
-        // 写回状态
-        self.grayscale.zoom = zoom;
+        // 平移边界：图像比视口小时居中显示，否则让图像始终铺满视口
+        pan_x = clamp_grayscale_pan(pan_x, image_width as f32, viewport_rect.width() / zoom);
+        pan_y = clamp_grayscale_pan(pan_y, image_height as f32, viewport_rect.height() / zoom);
+
+        // 写回状态。缩放在输入框编辑期间不能回写：egui 的 DragValue 一旦发现值被外部改动，
+        // 就会丢弃用户正在输入的文本，出现 “0.1.046” 这类拼接。
+        if zoom_changed_by_view {
+            self.grayscale.zoom = zoom;
+        }
+        self.grayscale.min_zoom = min_zoom;
         self.grayscale.pan_x = pan_x;
         self.grayscale.pan_y = pan_y;
 
@@ -552,6 +578,12 @@ impl BesApp {
         let vis_w = end_col - start_col;
         let vis_h = end_row - start_row;
 
+        // 缩小时每个纹理像素覆盖 stride×stride 个原图像素，纹理尺寸因此不超过视口，
+        // 避免“全图”视图下采样量按图像像素总数爆炸。
+        let stride = grayscale_sample_stride(zoom);
+        let tex_w = vis_w.div_ceil(stride);
+        let tex_h = vis_h.div_ceil(stride);
+
         // ========== 帧间缓存判断：参数没变就用 GPU 缩放，不重采样 ==========
         let cache_key = GrayscaleCacheKey {
             bits_per_pixel: self.grayscale.bits_per_pixel.value(),
@@ -560,6 +592,7 @@ impl BesApp {
             start_row,
             vis_w,
             vis_h,
+            stride,
         };
 
         let need_resample = self.grayscale_cache != Some(cache_key)
@@ -569,22 +602,40 @@ impl BesApp {
             // 采样并生成灰度图
             let levels = self.grayscale.bits_per_pixel.levels() as u32;
             let max_val = (levels - 1).max(1);
-            let mut pixels = vec![Color32::BLACK; vis_w * vis_h];
+            let mut pixels = vec![Color32::BLACK; tex_w * tex_h];
 
-            for dy in 0..vis_h {
-                let row = start_row + dy;
-                for dx in 0..vis_w {
-                    let col = start_col + dx;
-                    let pixel_index = row as u128 * image_width as u128 + col as u128;
-                    let bit_offset = pixel_index * bpp as u128;
-                    let gray = sample_grayscale_bit(document, bit_offset, bpp, max_val);
+            for ty in 0..tex_h {
+                let row_start = start_row + ty * stride;
+                let row_end = (row_start + stride).min(end_row);
+                // 一个纹理行覆盖的原图字节只读取一次
+                let block_bit_start = grayscale_pixel_bit(row_start, start_col, image_width, bpp);
+                let block_bit_end =
+                    grayscale_pixel_bit(row_end, end_col, image_width, bpp).min(total_bits);
+                let Some(data) = read_grayscale_bytes(document, block_bit_start, block_bit_end)
+                else {
+                    continue;
+                };
+                for tx in 0..tex_w {
+                    let col_start = start_col + tx * stride;
+                    let col_end = (col_start + stride).min(end_col);
+                    let gray = grayscale_block_gray(
+                        &data,
+                        block_bit_start,
+                        image_width,
+                        bpp,
+                        max_val,
+                        row_start,
+                        row_end,
+                        col_start,
+                        col_end,
+                    );
                     // 灰度反转：0 原始值 → 白纸；max 原始值 → 黑墨
                     let gray = (255.0 * (1.0 - gray as f32 / 255.0)).round() as u8;
-                    pixels[dy * vis_w + dx] = Color32::from_gray(gray);
+                    pixels[ty * tex_w + tx] = Color32::from_gray(gray);
                 }
             }
 
-            let image = egui::ColorImage::new([vis_w, vis_h], pixels);
+            let image = egui::ColorImage::new([tex_w, tex_h], pixels);
             if let Some(texture) = &mut self.grayscale_texture {
                 texture.set(image, egui::TextureOptions::NEAREST);
             } else {
@@ -607,7 +658,7 @@ impl BesApp {
             Vec2::new(vis_w as f32 * zoom, vis_h as f32 * zoom),
         );
 
-        ui.painter().image(
+        ui.painter().with_clip_rect(viewport_rect).image(
             texture.id(),
             draw_rect,
             Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
@@ -1070,39 +1121,112 @@ pub(super) fn frame_scroll_offset(index: usize, row_height: f32, row_spacing: f3
     index as f32 * (row_height + row_spacing)
 }
 
-#[doc = "从文档指定 bit 偏移处采样 bpp 位，映射到 0-255 灰度值。"]
-fn sample_grayscale_bit(
+#[doc = "计算把整幅图像放进视口所需的缩放倍率，不设 0.5 下限。"]
+pub(super) fn grayscale_fit_zoom(viewport: Vec2, image_width: u64, image_height: u64) -> f32 {
+    if viewport.x <= 0.0 || viewport.y <= 0.0 || image_width == 0 || image_height == 0 {
+        return 1.0;
+    }
+    (viewport.x / image_width as f32)
+        .min(viewport.y / image_height as f32)
+        .clamp(0.0001, 64.0)
+}
+
+#[doc = "返回缩小视图下每个纹理像素覆盖的原图像素步长，使纹理尺寸不超过视口。"]
+pub(super) fn grayscale_sample_stride(zoom: f32) -> usize {
+    (1.0 / zoom.max(0.0001)).ceil().max(1.0) as usize
+}
+
+#[doc = "限制平移量：图像比视口小时居中显示，否则让图像始终铺满视口。"]
+pub(super) fn clamp_grayscale_pan(pan: f32, image_size: f32, view_size: f32) -> f32 {
+    if image_size <= view_size {
+        (view_size - image_size) / 2.0
+    } else {
+        pan.clamp(view_size - image_size, 0.0)
+    }
+}
+
+#[doc = "返回图像坐标 (row, col) 处像素起始的 bit 偏移。"]
+fn grayscale_pixel_bit(row: usize, col: usize, image_width: u64, bpp: usize) -> u128 {
+    (row as u128 * image_width as u128 + col as u128) * bpp as u128
+}
+
+#[doc = "读取 [bit_start, bit_end) 覆盖的字节，超出文件的部分自动截断。"]
+fn read_grayscale_bytes(
     document: &BinaryDocument,
-    bit_offset: u128,
+    bit_start: u128,
+    bit_end: u128,
+) -> Option<Vec<u8>> {
+    let byte_start = u64::try_from(bit_start / 8).ok()?;
+    let byte_end = u64::try_from(bit_end.div_ceil(8))
+        .ok()?
+        .min(document.len());
+    if byte_end <= byte_start {
+        return None;
+    }
+    document
+        .read(ByteRange::new(byte_start, byte_end - byte_start))
+        .ok()
+}
+
+#[doc = "计算一块原图像素降采样后的平均灰度，块内每个方向最多取 GRAYSCALE_BLOCK_SAMPLES 个样本。"]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn grayscale_block_gray(
+    data: &[u8],
+    base_bit: u128,
+    image_width: u64,
     bpp: usize,
     max_val: u32,
+    row_start: usize,
+    row_end: usize,
+    col_start: usize,
+    col_end: usize,
 ) -> u8 {
-    let byte_start = (bit_offset / 8) as u64;
-    let bit_in_byte = (bit_offset % 8) as usize;
-    let bit_end = bit_offset + bpp as u128;
-    let byte_end = ((bit_end + 7) / 8) as u64;
-    let doc_len = document.len();
-    if byte_start >= doc_len {
-        return 0;
+    let rows = row_end - row_start;
+    let cols = col_end - col_start;
+    let sample_rows = rows.min(GRAYSCALE_BLOCK_SAMPLES);
+    let sample_cols = cols.min(GRAYSCALE_BLOCK_SAMPLES);
+    let base_byte_bit = base_bit & !7u128;
+    let mut total = 0u32;
+    let mut count = 0u32;
+    for sample_row in 0..sample_rows {
+        // 取块内的均匀分布位置，避免只取块首导致细笔画丢失
+        let row = row_start + (2 * sample_row + 1) * rows / (2 * sample_rows);
+        for sample_col in 0..sample_cols {
+            let col = col_start + (2 * sample_col + 1) * cols / (2 * sample_cols);
+            let bit_offset = grayscale_pixel_bit(row, col, image_width, bpp);
+            total += u32::from(decode_grayscale_sample(
+                data,
+                bit_offset - base_byte_bit,
+                bpp,
+                max_val,
+            ));
+            count += 1;
+        }
     }
-    let byte_end = byte_end.min(doc_len);
-    let Ok(data) = document.read(ByteRange::new(byte_start, byte_end - byte_start)) else {
+    // 块至少包含一个像素，样本数不为 0
+    (total / count) as u8
+}
+
+#[doc = "从已读入的数据中解码指定 bit 偏移处的 bpp 位样本，映射到 0-255 灰度值。"]
+pub(super) fn decode_grayscale_sample(data: &[u8], bit_offset: u128, bpp: usize, max_val: u32) -> u8 {
+    let byte_start = (bit_offset / 8) as usize;
+    let bit_in_byte = (bit_offset % 8) as usize;
+    let Some(&first_byte) = data.get(byte_start) else {
         return 0;
     };
     let mut value: u32 = 0;
     let mut collected = 0usize;
-    let mut data_idx = 0usize;
-    let mut current_byte = data.first().copied().unwrap_or(0);
+    let mut data_idx = byte_start;
     // 跳过起始 bit_in_byte 位（高位在前）
-    current_byte &= 0xFF >> bit_in_byte;
+    let mut current_byte = first_byte & (0xFF >> bit_in_byte);
     let mut remaining_bits_in_byte = 8 - bit_in_byte;
     while collected < bpp {
         if remaining_bits_in_byte == 0 {
             data_idx += 1;
-            if data_idx >= data.len() {
+            let Some(&next_byte) = data.get(data_idx) else {
                 break;
-            }
-            current_byte = data[data_idx];
+            };
+            current_byte = next_byte;
             remaining_bits_in_byte = 8;
         }
         let take = (bpp - collected).min(remaining_bits_in_byte);

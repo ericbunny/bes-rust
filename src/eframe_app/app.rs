@@ -18,9 +18,10 @@ mod workspace;
 use curve_view::{format_nearest_curve_point, nearest_point_at_x};
 #[cfg(test)]
 use data_view::{
-    display_character, edge_auto_scroll_delta, fixed_axis_rect, format_bit_text,
-    frame_click_offset, frame_scroll_offset, last_row_scroll_offset, selection_background_color,
-    virtual_scroll_row_count, visible_document_rows,
+    clamp_grayscale_pan, decode_grayscale_sample, display_character, edge_auto_scroll_delta,
+    fixed_axis_rect, format_bit_text, frame_click_offset, frame_scroll_offset,
+    grayscale_block_gray, grayscale_fit_zoom, grayscale_sample_stride, last_row_scroll_offset,
+    selection_background_color, virtual_scroll_row_count, visible_document_rows,
 };
 use workspace::default_dock_state;
 #[cfg(test)]
@@ -90,6 +91,7 @@ struct GrayscaleCacheKey {
     start_row: usize,
     vis_w: usize,
     vis_h: usize,
+    stride: usize,
 }
 
 impl BitsPerPixel {
@@ -231,8 +233,12 @@ struct GrayscaleViewState {
     bits_per_pixel: BitsPerPixel,
     pixels_per_row: usize,
     zoom: f32,
+    /// 视图回写的最小缩放倍率（随图像尺寸和视口变化），供缩放输入框限幅。
+    min_zoom: f32,
     pan_x: f32,
     pan_y: f32,
+    /// 一帧性的“全图”请求，由视图读取后清除。
+    fit_requested: bool,
 }
 
 impl Default for GrayscaleViewState {
@@ -241,8 +247,10 @@ impl Default for GrayscaleViewState {
             bits_per_pixel: BitsPerPixel::EIGHT,
             pixels_per_row: 512,
             zoom: 1.0,
+            min_zoom: 0.5,
             pan_x: 0.0,
             pan_y: 0.0,
+            fit_requested: false,
         }
     }
 }
@@ -876,12 +884,26 @@ impl BesApp {
                         .size(12.0)
                         .color(muted_text(ui)),
                 );
+                let min_zoom = self.grayscale.min_zoom.min(64.0);
                 ui.add(
                     egui::DragValue::new(&mut self.grayscale.zoom)
-                        .range(0.5..=64.0)
+                        .range(min_zoom..=64.0)
                         .speed(0.1)
+                        // 输入过程中不逐字生效，回车或失焦后一次性提交
+                        .update_while_editing(false)
                         .prefix(""),
                 );
+                if ui
+                    .add(
+                        egui::Button::new("全图")
+                            .small()
+                            .corner_radius(4),
+                    )
+                    .on_hover_text("把整幅灰度图缩放进视口")
+                    .clicked()
+                {
+                    self.grayscale.fit_requested = true;
+                }
                 if ui
                     .add(
                         egui::Button::new("重置视图")
@@ -2162,9 +2184,11 @@ mod tests {
         FrameStatus, NavigationTarget, OpenDocument, PlotRenderer, Selection, SelectionMode, SelectionPoint,
         VerticalAxisMode, ToolbarLayout, WorkspaceTab, configure_visuals, curve_actions_enabled,
         default_dock_state,
-        display_character, dropped_file_paths, edge_auto_scroll_delta, fixed_axis_rect,
-        format_bit_text, format_byte_count, format_duration, format_nearest_curve_point,
-        frame_click_offset, frame_index_at, frame_scroll_offset, last_row_scroll_offset,
+        clamp_grayscale_pan, decode_grayscale_sample, display_character, dropped_file_paths,
+        edge_auto_scroll_delta, fixed_axis_rect, format_bit_text, format_byte_count,
+        format_duration, format_nearest_curve_point, frame_click_offset, frame_index_at,
+        frame_scroll_offset, grayscale_block_gray, grayscale_fit_zoom, grayscale_sample_stride,
+        last_row_scroll_offset,
         navigation_target_offset, nearest_point_at_x, open_workspace_tab, parse_offset,
         selection_background_color, selection_menu_position, selection_status_text,
         toolbar_fraction_for_height, virtual_scroll_row_count, visible_document_rows,
@@ -3061,5 +3085,70 @@ mod tests {
         assert_eq!(frame_index_at(&frames, 12), 1);
         assert_eq!(frame_index_at(&frames, 24), 2);
         assert_eq!(frame_index_at(&frames, 4_096), 2);
+    }
+
+    #[test]
+    fn grayscale_fit_zoom_makes_the_whole_image_visible() {
+        // 512×2048 的图像在 1200×700 视口里，高度决定倍率：700/2048
+        let zoom = grayscale_fit_zoom(egui::vec2(1200.0, 700.0), 512, 2048);
+        assert!((zoom - 700.0 / 2048.0).abs() < 1e-5, "{zoom}");
+        assert!(zoom < 0.5, "整图倍率必须能低于原有的 0.5 下限");
+
+        // 宽度受限时取宽度比例
+        let wide = grayscale_fit_zoom(egui::vec2(1200.0, 700.0), 4096, 32);
+        assert!((wide - 1200.0 / 4096.0).abs() < 1e-5, "{wide}");
+
+        // 退化视口不产生 0 或 NaN
+        assert_eq!(grayscale_fit_zoom(egui::vec2(0.0, 0.0), 512, 512), 1.0);
+    }
+
+    #[test]
+    fn grayscale_sample_stride_keeps_texture_within_the_viewport() {
+        assert_eq!(grayscale_sample_stride(4.0), 1);
+        assert_eq!(grayscale_sample_stride(1.0), 1);
+        assert_eq!(grayscale_sample_stride(0.5), 2);
+        assert_eq!(grayscale_sample_stride(0.3418), 3);
+
+        // 整图倍率下纹理宽度约等于视口宽度，而不是图像宽度
+        let zoom = 0.3418_f32;
+        let viewport_width = 1200.0_f32;
+        let columns = (viewport_width / zoom).ceil() as usize + 2;
+        let texture_width = columns.div_ceil(grayscale_sample_stride(zoom));
+        assert!(
+            texture_width <= viewport_width as usize + 8,
+            "{texture_width}"
+        );
+    }
+
+    #[test]
+    fn decodes_grayscale_samples_from_the_read_bytes() {
+        let data = [0b1010_1010, 0b0101_0000];
+        assert_eq!(decode_grayscale_sample(&data, 0, 4, 15), 170);
+        assert_eq!(decode_grayscale_sample(&data, 4, 4, 15), 170);
+        assert_eq!(decode_grayscale_sample(&data, 8, 4, 15), 85);
+        assert_eq!(decode_grayscale_sample(&data, 0, 1, 1), 255);
+        assert_eq!(decode_grayscale_sample(&data, 1, 1, 1), 0);
+        assert_eq!(decode_grayscale_sample(&[], 0, 1, 1), 0);
+    }
+
+    #[test]
+    fn grayscale_block_gray_averages_the_block_samples() {
+        // 2×2 的单比特图像：全部为墨点时平均为最高灰度
+        let all_ink = [0b1111_0000];
+        assert_eq!(grayscale_block_gray(&all_ink, 0, 2, 1, 1, 0, 2, 0, 2), 255);
+
+        // 只有一个墨点时平均后约为 1/4
+        let one_ink = [0b1000_0000];
+        assert_eq!(grayscale_block_gray(&one_ink, 0, 2, 1, 1, 0, 2, 0, 2), 63);
+    }
+
+    #[test]
+    fn clamp_grayscale_pan_centers_small_images_and_keeps_large_ones_covering() {
+        // 图像比视口小：居中，忽略已有平移量
+        assert_eq!(clamp_grayscale_pan(5180.0, 1000.0, 1512.0), 256.0);
+        // 图像比视口大：平移限制在 [视口-图像, 0]
+        assert_eq!(clamp_grayscale_pan(300.0, 10000.0, 1512.0), 0.0);
+        assert_eq!(clamp_grayscale_pan(-50000.0, 10000.0, 1512.0), -8488.0);
+        assert_eq!(clamp_grayscale_pan(-1000.0, 10000.0, 1512.0), -1000.0);
     }
 }

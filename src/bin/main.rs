@@ -1,5 +1,5 @@
-//! cargo run --bin bes_egui --release
-//! cargo build --bin bes_egui --release
+//! cargo run --release
+//! cargo build --release
 //!
 #![cfg_attr(windows, windows_subsystem = "windows")]
 

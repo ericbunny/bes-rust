@@ -20,7 +20,8 @@ use curve_view::{format_nearest_curve_point, nearest_point_at_x};
 use data_view::{
     clamp_grayscale_pan, decode_grayscale_sample, display_character, edge_auto_scroll_delta,
     fixed_axis_rect, format_bit_text, frame_click_offset, frame_scroll_offset,
-    grayscale_block_gray, grayscale_fit_zoom, grayscale_overview_rect, grayscale_sample_stride,
+    grayscale_block_gray, grayscale_fit_zoom, grayscale_overview_rect, grayscale_overview_stride,
+    grayscale_sample_stride,
     grayscale_sample_window,
     last_row_scroll_offset,
     selection_background_color, virtual_scroll_row_count, visible_document_rows,
@@ -337,6 +338,8 @@ pub struct BesApp {
     pending_workspace_tabs: Vec<WorkspaceTab>,
     applied_toolbar_layout: Option<ToolbarLayout>,
     data_view_rect: Option<Rect>,
+    /// 是否已完成首帧的最大化，避免每帧覆盖用户的手动还原。
+    startup_maximized: bool,
     selection_menu_open: bool,
     selection_menu_position: egui::Pos2,
     bytes_per_row: usize,
@@ -402,6 +405,7 @@ impl BesApp {
             pending_workspace_tabs: Vec::new(),
             applied_toolbar_layout: None,
             data_view_rect: None,
+            startup_maximized: false,
             selection_menu_open: false,
             selection_menu_position: egui::Pos2::ZERO,
             bytes_per_row: Self::DEFAULT_BYTES_PER_ROW,
@@ -1711,6 +1715,12 @@ impl eframe::App for BesApp {
         self.poll_frame_analysis(&context);
         self.data_view_rect = None;
 
+        // 首帧强制最大化：持久化的窗口状态可能残留“未最大化 + 极小尺寸”，直接覆盖一次
+        if !self.startup_maximized {
+            self.startup_maximized = true;
+            context.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
+
         let colors = ui_palette(ui);
         egui::Panel::bottom("status")
             .frame(
@@ -2206,11 +2216,12 @@ mod tests {
         edge_auto_scroll_delta, fixed_axis_rect, format_bit_text, format_byte_count,
         format_duration, format_nearest_curve_point, frame_click_offset, frame_index_at,
         frame_scroll_offset, grayscale_block_gray, grayscale_fit_zoom, grayscale_overview_rect,
-        grayscale_sample_stride, grayscale_sample_window,
+        grayscale_overview_stride, grayscale_sample_stride, grayscale_sample_window,
         last_row_scroll_offset,
         navigation_target_offset, nearest_point_at_x, open_workspace_tab, parse_offset,
         selection_background_color, selection_menu_position, selection_status_text,
-        toolbar_fraction_for_height, virtual_scroll_row_count, visible_document_rows,
+        toolbar_fraction_for_height, virtual_scroll_row_count,
+        visible_document_rows,
     };
 
     #[derive(Debug)]
@@ -2257,6 +2268,7 @@ mod tests {
             pending_workspace_tabs: Vec::new(),
             applied_toolbar_layout: None,
             data_view_rect: None,
+            startup_maximized: false,
             selection_menu_open: false,
             selection_menu_position: egui::Pos2::ZERO,
             bytes_per_row: 16,
@@ -3208,5 +3220,50 @@ mod tests {
         assert_eq!(clamp_grayscale_pan(300.0, 10000.0, 1512.0), 0.0);
         assert_eq!(clamp_grayscale_pan(-50000.0, 10000.0, 1512.0), -8488.0);
         assert_eq!(clamp_grayscale_pan(-1000.0, 10000.0, 1512.0), -1000.0);
+    }
+
+    #[test]
+    fn grayscale_overview_texture_stays_within_the_limits() {
+        // 1 像素宽、数千万行：旧实现会把纹理撑到数千行，被 egui 拒绝并直接 panic
+        let stride = grayscale_overview_stride(1, 33_554_432);
+        assert!(33_554_432_usize.div_ceil(stride) <= 126, "{stride}");
+        // 很宽且不矮时，宽高都要受限
+        let stride = grayscale_overview_stride(65_536, 13_389);
+        assert!(65_536_usize.div_ceil(stride) <= 168, "{stride}");
+        assert!(13_389_usize.div_ceil(stride) <= 126, "{stride}");
+        // 小图不降采样
+        assert_eq!(grayscale_overview_stride(100, 80), 1);
+    }
+
+    #[test]
+    fn tall_grayscale_image_renders_without_exceeding_texture_limits() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&vec![0x5A; 4 * 1024 * 1024]).unwrap();
+        let document = Arc::new(BinaryDocument::open(file.path()).unwrap());
+        let mut app = test_app(document);
+        app.display_mode = DisplayMode::GrayscaleBitmap;
+        // 每行 1 像素、1 bit/像素：图像高度达 3300 万行
+        app.grayscale.bits_per_pixel.value = 1;
+        app.grayscale.pixels_per_row = 1;
+        let context = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1200.0, 760.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut output = context.run_ui(input, |context| {
+            egui::CentralPanel::default().show(context, |ui| app.hex_view(ui));
+        });
+        output.textures_delta.clear();
+
+        let size = app
+            .grayscale_overview_texture
+            .as_ref()
+            .expect("鹰眼图纹理应已生成")
+            .size();
+        assert!(size[0] <= 168 && size[1] <= 126, "{size:?}");
     }
 }

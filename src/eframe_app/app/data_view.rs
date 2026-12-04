@@ -30,6 +30,8 @@ const GRAYSCALE_REFINE_DELAY: Duration = Duration::from_millis(50);
 /// 鹰眼图（全图缩略图）的最大尺寸。
 const GRAYSCALE_OVERVIEW_MAX_WIDTH: f32 = 168.0;
 const GRAYSCALE_OVERVIEW_MAX_HEIGHT: f32 = 126.0;
+/// 鹰眼图单边的最小长度，避免极端长宽比时缩成一条线而无法点击。
+const GRAYSCALE_OVERVIEW_MIN_SIDE: f32 = 12.0;
 
 /// 鹰眼图与面板边缘的间距。
 const GRAYSCALE_OVERVIEW_MARGIN: f32 = 8.0;
@@ -1329,11 +1331,11 @@ fn grayscale_overview_scale(image_width: u64, image_height: u64) -> f32 {
         .min(1.0)
 }
 
-#[doc = "鹰眼图纹理每个像素覆盖的原图像素数。"]
-fn grayscale_overview_stride(image_width: u64, image_height: u64) -> usize {
-    (1.0 / grayscale_overview_scale(image_width, image_height).max(0.0001))
-        .ceil()
-        .max(1.0) as usize
+#[doc = "鹰眼图纹理每个像素覆盖的原图像素数，保证纹理宽高都不超过鹰眼图最大尺寸。"]
+pub(super) fn grayscale_overview_stride(image_width: u64, image_height: u64) -> usize {
+    let stride_x = image_width.div_ceil(GRAYSCALE_OVERVIEW_MAX_WIDTH as u64);
+    let stride_y = image_height.div_ceil(GRAYSCALE_OVERVIEW_MAX_HEIGHT as u64);
+    stride_x.max(stride_y).max(1) as usize
 }
 
 #[doc = "计算鹰眼图在视口右下角的矩形；视口放不下时返回 None。"]
@@ -1344,8 +1346,8 @@ pub(super) fn grayscale_overview_rect(
 ) -> Option<Rect> {
     let scale = grayscale_overview_scale(image_width, image_height);
     let size = Vec2::new(
-        (image_width as f32 * scale).max(1.0),
-        (image_height as f32 * scale).max(1.0),
+        (image_width as f32 * scale).max(GRAYSCALE_OVERVIEW_MIN_SIDE),
+        (image_height as f32 * scale).max(GRAYSCALE_OVERVIEW_MIN_SIDE),
     );
     if viewport.width() < size.x + 2.0 * GRAYSCALE_OVERVIEW_MARGIN
         || viewport.height() < size.y + 2.0 * GRAYSCALE_OVERVIEW_MARGIN

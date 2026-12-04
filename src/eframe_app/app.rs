@@ -20,7 +20,9 @@ use curve_view::{format_nearest_curve_point, nearest_point_at_x};
 use data_view::{
     clamp_grayscale_pan, decode_grayscale_sample, display_character, edge_auto_scroll_delta,
     fixed_axis_rect, format_bit_text, frame_click_offset, frame_scroll_offset,
-    grayscale_block_gray, grayscale_fit_zoom, grayscale_sample_stride, last_row_scroll_offset,
+    grayscale_block_gray, grayscale_fit_zoom, grayscale_overview_rect, grayscale_sample_stride,
+    grayscale_sample_window,
+    last_row_scroll_offset,
     selection_background_color, virtual_scroll_row_count, visible_document_rows,
 };
 use workspace::default_dock_state;
@@ -92,6 +94,14 @@ struct GrayscaleCacheKey {
     vis_w: usize,
     vis_h: usize,
     stride: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GrayscaleOverviewKey {
+    bits_per_pixel: u32,
+    pixels_per_row: usize,
+    image_width: u64,
+    image_height: u64,
 }
 
 impl BitsPerPixel {
@@ -312,6 +322,8 @@ pub struct BesApp {
     bitmap_texture: Option<egui::TextureHandle>,
     grayscale_texture: Option<egui::TextureHandle>,
     grayscale_cache: Option<GrayscaleCacheKey>,
+    grayscale_overview_texture: Option<egui::TextureHandle>,
+    grayscale_overview_cache: Option<GrayscaleOverviewKey>,
     display_mode: DisplayMode,
     vertical_axis_mode: VerticalAxisMode,
     selection_mode: SelectionMode,
@@ -375,6 +387,8 @@ impl BesApp {
             bitmap_texture: None,
             grayscale_texture: None,
             grayscale_cache: None,
+            grayscale_overview_texture: None,
+            grayscale_overview_cache: None,
             display_mode: DisplayMode::HexCharacterMapping,
             vertical_axis_mode: VerticalAxisMode::FrameNumber,
             selection_mode: SelectionMode::Continuous,
@@ -486,6 +500,8 @@ impl BesApp {
         self.bitmap_texture = None;
         self.grayscale_texture = None;
         self.grayscale_cache = None;
+        self.grayscale_overview_texture = None;
+        self.grayscale_overview_cache = None;
         self.status = format!("已打开 {}（{} 字节）", path.display(), len);
     }
 
@@ -508,6 +524,8 @@ impl BesApp {
             self.bitmap_texture = None;
             self.grayscale_texture = None;
             self.grayscale_cache = None;
+            self.grayscale_overview_texture = None;
+            self.grayscale_overview_cache = None;
             self.search_results.clear();
             self.frames.clear();
             self.status = "请打开一个二进制文件或拖拽文件到此处".to_owned();
@@ -2187,7 +2205,8 @@ mod tests {
         clamp_grayscale_pan, decode_grayscale_sample, display_character, dropped_file_paths,
         edge_auto_scroll_delta, fixed_axis_rect, format_bit_text, format_byte_count,
         format_duration, format_nearest_curve_point, frame_click_offset, frame_index_at,
-        frame_scroll_offset, grayscale_block_gray, grayscale_fit_zoom, grayscale_sample_stride,
+        frame_scroll_offset, grayscale_block_gray, grayscale_fit_zoom, grayscale_overview_rect,
+        grayscale_sample_stride, grayscale_sample_window,
         last_row_scroll_offset,
         navigation_target_offset, nearest_point_at_x, open_workspace_tab, parse_offset,
         selection_background_color, selection_menu_position, selection_status_text,
@@ -2223,6 +2242,8 @@ mod tests {
             bitmap_texture: None,
             grayscale_texture: None,
             grayscale_cache: None,
+            grayscale_overview_texture: None,
+            grayscale_overview_cache: None,
             display_mode: DisplayMode::HexCharacterMapping,
             vertical_axis_mode: VerticalAxisMode::FrameNumber,
             selection_mode: SelectionMode::Continuous,
@@ -3121,6 +3142,39 @@ mod tests {
     }
 
     #[test]
+    fn grayscale_sample_window_pads_the_viewport_and_clamps_to_the_image() {
+        // 视口 400×300，四周各留 25% 余量
+        assert_eq!(
+            grayscale_sample_window(10000, 10000, 1000.0, 2400.0, 400.0, 300.0),
+            Some((900, 2325, 600, 450))
+        );
+        // 余量超出图像时裁剪到边界内
+        assert_eq!(
+            grayscale_sample_window(1000, 800, 600.0, 500.0, 400.0, 300.0),
+            Some((500, 425, 500, 375))
+        );
+        assert_eq!(
+            grayscale_sample_window(0, 10, 0.0, 0.0, 100.0, 100.0),
+            None
+        );
+    }
+
+    #[test]
+    fn grayscale_overview_rect_sits_in_the_bottom_right_corner() {
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let rect = grayscale_overview_rect(viewport, 4000, 2000).expect("鹰眼图放得下");
+        // 等比缩放到最大宽度
+        assert!((rect.width() - 168.0).abs() < 0.5, "{rect:?}");
+        assert!((rect.height() - 84.0).abs() < 0.5, "{rect:?}");
+        // 右下角留出边距
+        assert!((rect.right() - (viewport.right() - 8.0)).abs() < 0.01);
+        assert!((rect.bottom() - (viewport.bottom() - 8.0)).abs() < 0.01);
+        // 视口比鹰眼图还小时不显示
+        let tiny = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(60.0, 60.0));
+        assert!(grayscale_overview_rect(tiny, 4000, 2000).is_none());
+    }
+
+    #[test]
     fn decodes_grayscale_samples_from_the_read_bytes() {
         let data = [0b1010_1010, 0b0101_0000];
         assert_eq!(decode_grayscale_sample(&data, 0, 4, 15), 170);
@@ -3129,6 +3183,10 @@ mod tests {
         assert_eq!(decode_grayscale_sample(&data, 0, 1, 1), 255);
         assert_eq!(decode_grayscale_sample(&data, 1, 1, 1), 0);
         assert_eq!(decode_grayscale_sample(&[], 0, 1, 1), 0);
+        // 8 位时按字节对齐直取
+        assert_eq!(decode_grayscale_sample(&[10, 200], 0, 8, 255), 10);
+        assert_eq!(decode_grayscale_sample(&[10, 200], 8, 8, 255), 200);
+        assert_eq!(decode_grayscale_sample(&[10, 200], 16, 8, 255), 0);
     }
 
     #[test]

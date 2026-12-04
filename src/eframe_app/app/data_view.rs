@@ -1,12 +1,12 @@
-use std::ops::Range;
+use std::{ops::Range, time::Duration};
 
 use eframe::egui::{
     self, Align2, Color32, FontId, Rect, RichText, ScrollArea, Sense, TextStyle, Vec2,
 };
 
 use super::{
-    ASCII_CELL_WIDTH, BesApp, DisplayMode, GrayscaleCacheKey, NavigationTarget, accent_text,
-    muted_text, subtle_text, ui_palette,
+    ASCII_CELL_WIDTH, BesApp, DisplayMode, GrayscaleCacheKey, GrayscaleOverviewKey,
+    NavigationTarget, accent_text, muted_text, subtle_text, ui_palette,
 };
 use crate::eframe_app::{
     BinaryDocument, ByteRange, FrameIndex,
@@ -17,6 +17,22 @@ const MAX_VIRTUAL_SCROLL_ROWS: usize = 1_000_000;
 
 /// 灰度位图降采样时，每个方向在块内最多取的样本数。
 const GRAYSCALE_BLOCK_SAMPLES: usize = 2;
+
+/// 采样窗口在视口四周额外覆盖的余量（占视口尺寸的比例），窗口内平移可直接复用纹理。
+const GRAYSCALE_SAMPLE_MARGIN: f32 = 0.25;
+
+/// 滚轮每点滚动量对应的缩放指数，一个滚轮刻度（约 40 点）约放大 20%。
+const GRAYSCALE_ZOOM_SPEED: f32 = 0.005;
+
+/// 交互结束后等待多久再按当前倍率细化纹理（用于安排一次重绘）。
+const GRAYSCALE_REFINE_DELAY: Duration = Duration::from_millis(50);
+
+/// 鹰眼图（全图缩略图）的最大尺寸。
+const GRAYSCALE_OVERVIEW_MAX_WIDTH: f32 = 168.0;
+const GRAYSCALE_OVERVIEW_MAX_HEIGHT: f32 = 126.0;
+
+/// 鹰眼图与面板边缘的间距。
+const GRAYSCALE_OVERVIEW_MARGIN: f32 = 8.0;
 
 impl BesApp {
     #[doc = "按当前显示模式绘制可滚动的二进制数据视图。"]
@@ -443,7 +459,8 @@ impl BesApp {
 
     #[doc = "灰度位图视图：按 bpp 采样原始数据生成灰度图，支持缩放和平移。"]
     pub(super) fn grayscale_bitmap_view(&mut self, ui: &mut egui::Ui) {
-        let Some(document) = self.document.as_ref() else {
+        // 克隆 Arc 让文档借用与后续 &mut self 调用解耦，避免借用冲突
+        let Some(document) = self.document.clone() else {
             return;
         };
         let total_bits = document.len() as u128 * 8;
@@ -475,6 +492,11 @@ impl BesApp {
             return;
         }
         let response = ui.allocate_rect(viewport_rect, Sense::drag() | Sense::hover());
+        // 鹰眼图占住右下角，落在它上面的滚轮/拖拽交给鹰眼图自己处理
+        let overview_rect = grayscale_overview_rect(viewport_rect, image_width, image_height);
+        let pointer_over_overview = overview_rect.is_some_and(|rect| {
+            ui.input(|input| input.pointer.hover_pos()).is_some_and(|pos| rect.contains(pos))
+        });
 
         // 缩放下限随图像尺寸变化：整幅图刚好放进视口时即为最小倍率
         let fit_zoom = grayscale_fit_zoom(viewport_rect.size(), image_width, image_height);
@@ -492,13 +514,16 @@ impl BesApp {
             .rect_filled(viewport_rect, 0.0, bg_color);
 
         // ========== 滚轮缩放：以鼠标位置为锚点 ==========
-        if response.hovered() {
+        if response.hovered() && !pointer_over_overview {
             let wheel_delta = response.ctx.input(|i| i.smooth_scroll_delta.y);
             if wheel_delta.abs() > 0.0 {
-                let factor = (1.0 - wheel_delta * 0.001).clamp(0.9, 1.11);
+                // 指数步进：滚轮上滚放大、下滚缩小，缩得越远每格变化越细，且小倍率下也能生效
+                let factor = (wheel_delta * GRAYSCALE_ZOOM_SPEED)
+                    .exp()
+                    .clamp(0.5, 2.0);
                 let old_zoom = zoom;
                 let new_zoom = (zoom * factor).clamp(min_zoom, 64.0);
-                if (new_zoom - old_zoom).abs() > 0.01 {
+                if new_zoom != old_zoom {
                     zoom = new_zoom;
                     zoom_changed_by_view = true;
                     if let Some(mouse_pos) = response.hover_pos() {
@@ -514,7 +539,7 @@ impl BesApp {
         }
 
         // ========== 拖拽平移：左键/中键/右键 ==========
-        if response.dragged() {
+        if response.dragged() && !pointer_over_overview {
             let delta = response.drag_delta();
             pan_x += delta.x / zoom;
             pan_y += delta.y / zoom;
@@ -552,90 +577,71 @@ impl BesApp {
         self.grayscale.pan_x = pan_x;
         self.grayscale.pan_y = pan_y;
 
-        // ========== 计算可视像素范围 ==========
-        let viewport_width = viewport_rect.width();
-        let viewport_height = viewport_rect.height();
-        let visible_pixel_width = (viewport_width / zoom).ceil() as usize + 2;
-        let visible_pixel_height = (viewport_height / zoom).ceil() as usize + 2;
-
-        let start_col = (0.0 - pan_x).floor() as isize;
-        let start_row = (0.0 - pan_y).floor() as isize;
-        let end_col = start_col + visible_pixel_width as isize + 1;
-        let end_row = start_row + visible_pixel_height as isize + 1;
-
-        // 裁剪到有效范围
-        let start_col = start_col.max(0) as usize;
-        let start_row = start_row.max(0) as usize;
-        let end_col = end_col.min(image_width as isize) as usize;
-        let end_row = end_row.min(image_height as isize) as usize;
-
-        if start_col >= end_col || start_row >= end_row {
-            self.grayscale_cache = None;
-            self.draw_grayscale_info_overlay(ui, viewport_rect, image_width, image_height);
+        // ========== 采样窗口与纹理复用 ==========
+        // 视口对应的图像坐标范围（pan 以图像像素为单位，乘 zoom 得到屏幕偏移）
+        let view_left = -pan_x;
+        let view_top = -pan_y;
+        let view_width_px = viewport_rect.width() / zoom;
+        let view_height_px = viewport_rect.height() / zoom;
+        let Some((win_col, win_row, win_w, win_h)) = grayscale_sample_window(
+            image_width as usize,
+            image_height as usize,
+            view_left,
+            view_top,
+            view_width_px,
+            view_height_px,
+        ) else {
+            self.draw_grayscale_info_overlay(ui, viewport_rect, image_width, image_height, 0.0);
             return;
-        }
-
-        let vis_w = end_col - start_col;
-        let vis_h = end_row - start_row;
-
-        // 缩小时每个纹理像素覆盖 stride×stride 个原图像素，纹理尺寸因此不超过视口，
-        // 避免“全图”视图下采样量按图像像素总数爆炸。
-        let stride = grayscale_sample_stride(zoom);
-        let tex_w = vis_w.div_ceil(stride);
-        let tex_h = vis_h.div_ceil(stride);
-
-        // ========== 帧间缓存判断：参数没变就用 GPU 缩放，不重采样 ==========
-        let cache_key = GrayscaleCacheKey {
-            bits_per_pixel: self.grayscale.bits_per_pixel.value(),
-            pixels_per_row,
-            start_col,
-            start_row,
-            vis_w,
-            vis_h,
-            stride,
         };
 
-        let need_resample = self.grayscale_cache != Some(cache_key)
-            || self.grayscale_texture.is_none();
+        // 缩小时每个纹理像素覆盖 stride×stride 个原图像素，纹理尺寸因此与视口同量级，
+        // 避免“全图”视图下采样量按图像像素总数爆炸。
+        let required_stride = grayscale_sample_stride(zoom);
+
+        // ========== 帧间缓存判断：参数一致且旧窗口仍覆盖视口时，平移不再重采样 ==========
+        let bpp_value = self.grayscale.bits_per_pixel.value();
+        let max_val = (self.grayscale.bits_per_pixel.levels() - 1).max(1);
+        let cached_matches_view = self.grayscale_texture.is_some()
+            && self.grayscale_cache.is_some_and(|key| {
+                key.bits_per_pixel == bpp_value
+                    && key.pixels_per_row == pixels_per_row
+                    && key.start_col as f32 <= view_left
+                    && (key.start_col + key.vis_w) as f32 >= view_left + view_width_px
+                    && key.start_row as f32 <= view_top
+                    && (key.start_row + key.vis_h) as f32 >= view_top + view_height_px
+            });
+        let cached_stride_ok = self
+            .grayscale_cache
+            .is_some_and(|key| key.stride <= required_stride);
+        // 交互过程中（滚轮/拖拽）优先保证画面完整：分辨率不足时先用 GPU 放大旧纹理顶着显示，
+        // 停下后再按当前倍率重采样一次，避免连续缩放时每帧都阻塞在重采样上。
+        let interacting = response.dragged() || ui.input(|input| input.is_scrolling());
+        if cached_matches_view && !cached_stride_ok && interacting {
+            ui.ctx().request_repaint_after(GRAYSCALE_REFINE_DELAY);
+        }
+        let need_resample = !cached_matches_view || (!cached_stride_ok && !interacting);
 
         if need_resample {
             // 采样并生成灰度图
-            let levels = self.grayscale.bits_per_pixel.levels() as u32;
-            let max_val = (levels - 1).max(1);
-            let mut pixels = vec![Color32::BLACK; tex_w * tex_h];
-
-            for ty in 0..tex_h {
-                let row_start = start_row + ty * stride;
-                let row_end = (row_start + stride).min(end_row);
-                // 一个纹理行覆盖的原图字节只读取一次
-                let block_bit_start = grayscale_pixel_bit(row_start, start_col, image_width, bpp);
-                let block_bit_end =
-                    grayscale_pixel_bit(row_end, end_col, image_width, bpp).min(total_bits);
-                let Some(data) = read_grayscale_bytes(document, block_bit_start, block_bit_end)
-                else {
-                    continue;
-                };
-                for tx in 0..tex_w {
-                    let col_start = start_col + tx * stride;
-                    let col_end = (col_start + stride).min(end_col);
-                    let gray = grayscale_block_gray(
-                        &data,
-                        block_bit_start,
-                        image_width,
-                        bpp,
-                        max_val,
-                        row_start,
-                        row_end,
-                        col_start,
-                        col_end,
-                    );
-                    // 灰度反转：0 原始值 → 白纸；max 原始值 → 黑墨
-                    let gray = (255.0 * (1.0 - gray as f32 / 255.0)).round() as u8;
-                    pixels[ty * tex_w + tx] = Color32::from_gray(gray);
-                }
-            }
-
-            let image = egui::ColorImage::new([tex_w, tex_h], pixels);
+            let pixels = sample_grayscale_pixels(
+                &document,
+                bpp,
+                image_width,
+                max_val,
+                win_col,
+                win_row,
+                win_w,
+                win_h,
+                required_stride,
+            );
+            let image = egui::ColorImage::new(
+                [
+                    win_w.div_ceil(required_stride),
+                    win_h.div_ceil(required_stride),
+                ],
+                pixels,
+            );
             if let Some(texture) = &mut self.grayscale_texture {
                 texture.set(image, egui::TextureOptions::NEAREST);
             } else {
@@ -645,17 +651,36 @@ impl BesApp {
                     egui::TextureOptions::NEAREST,
                 ));
             }
-            self.grayscale_cache = Some(cache_key);
+            self.grayscale_cache = Some(GrayscaleCacheKey {
+                bits_per_pixel: bpp_value,
+                pixels_per_row,
+                start_col: win_col,
+                start_row: win_row,
+                vis_w: win_w,
+                vis_h: win_h,
+                stride: required_stride,
+            });
         }
 
         // ========== 渲染（GPU 缩放） ==========
-        let texture = self.grayscale_texture.as_ref().unwrap();
+        // 按纹理实际覆盖的窗口摆放：放大后即使本帧还没重采样，旧纹理也显示在正确位置
+        let Some(cache_key) = self.grayscale_cache else {
+            self.draw_grayscale_info_overlay(ui, viewport_rect, image_width, image_height, 0.0);
+            return;
+        };
+        let Some(texture) = self.grayscale_texture.as_ref() else {
+            self.draw_grayscale_info_overlay(ui, viewport_rect, image_width, image_height, 0.0);
+            return;
+        };
         let draw_rect = Rect::from_min_size(
             egui::pos2(
-                viewport_rect.left() + start_col as f32 * zoom + pan_x * zoom,
-                viewport_rect.top() + start_row as f32 * zoom + pan_y * zoom,
+                viewport_rect.left() + cache_key.start_col as f32 * zoom + pan_x * zoom,
+                viewport_rect.top() + cache_key.start_row as f32 * zoom + pan_y * zoom,
             ),
-            Vec2::new(vis_w as f32 * zoom, vis_h as f32 * zoom),
+            Vec2::new(
+                cache_key.vis_w as f32 * zoom,
+                cache_key.vis_h as f32 * zoom,
+            ),
         );
 
         ui.painter().with_clip_rect(viewport_rect).image(
@@ -665,8 +690,145 @@ impl BesApp {
             Color32::WHITE,
         );
 
-        // 绘制状态覆盖层
-        self.draw_grayscale_info_overlay(ui, viewport_rect, image_width, image_height);
+        // 绘制状态覆盖层与鹰眼图
+        let overview_inset =
+            overview_rect.map_or(0.0, |rect| rect.height() + GRAYSCALE_OVERVIEW_MARGIN);
+        self.draw_grayscale_info_overlay(
+            ui,
+            viewport_rect,
+            image_width,
+            image_height,
+            overview_inset,
+        );
+        if let Some(rect) = overview_rect {
+            self.draw_grayscale_overview(
+                ui,
+                rect,
+                &document,
+                image_width,
+                image_height,
+                bpp,
+                max_val,
+                viewport_rect,
+            );
+        }
+    }
+
+    #[doc = "绘制右下角鹰眼图：全图缩略图 + 当前视口框，点击或拖拽可快速定位。"]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_grayscale_overview(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        document: &BinaryDocument,
+        image_width: u64,
+        image_height: u64,
+        bpp: usize,
+        max_val: u32,
+        viewport: Rect,
+    ) {
+        let key = GrayscaleOverviewKey {
+            bits_per_pixel: self.grayscale.bits_per_pixel.value(),
+            pixels_per_row: self.grayscale.pixels_per_row.max(1),
+            image_width,
+            image_height,
+        };
+        let stride = grayscale_overview_stride(image_width, image_height);
+        if self.grayscale_overview_cache != Some(key)
+            || self.grayscale_overview_texture.is_none()
+        {
+            let pixels = sample_grayscale_pixels(
+                document,
+                bpp,
+                image_width,
+                max_val,
+                0,
+                0,
+                image_width as usize,
+                image_height as usize,
+                stride,
+            );
+            let image = egui::ColorImage::new(
+                [
+                    (image_width as usize).div_ceil(stride),
+                    (image_height as usize).div_ceil(stride),
+                ],
+                pixels,
+            );
+            if let Some(texture) = &mut self.grayscale_overview_texture {
+                texture.set(image, egui::TextureOptions::NEAREST);
+            } else {
+                self.grayscale_overview_texture = Some(ui.ctx().load_texture(
+                    "bes_grayscale_overview",
+                    image,
+                    egui::TextureOptions::NEAREST,
+                ));
+            }
+            self.grayscale_overview_cache = Some(key);
+        }
+        let Some(texture) = self.grayscale_overview_texture.as_ref() else {
+            return;
+        };
+
+        let zoom = self.grayscale.zoom;
+        let view_w = viewport.width() / zoom;
+        let view_h = viewport.height() / zoom;
+        let response = ui.interact(
+            rect,
+            ui.id().with("grayscale_overview"),
+            Sense::click_and_drag(),
+        );
+        if (response.clicked() || response.dragged())
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let nx = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            let ny = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+            let left = nx * image_width as f32 - view_w / 2.0;
+            let top = ny * image_height as f32 - view_h / 2.0;
+            self.grayscale.pan_x = clamp_grayscale_pan(-left, image_width as f32, view_w);
+            self.grayscale.pan_y = clamp_grayscale_pan(-top, image_height as f32, view_h);
+        }
+
+        let painter = ui.painter().with_clip_rect(viewport);
+        painter.rect_filled(rect.expand(1.0), 2.0, Color32::from_black_alpha(160));
+        painter.image(
+            texture.id(),
+            rect,
+            Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        painter.rect_stroke(rect, 0.0, ui.visuals().window_stroke, egui::StrokeKind::Inside);
+
+        // 当前视口在图中的位置
+        let view_left = -self.grayscale.pan_x;
+        let view_top = -self.grayscale.pan_y;
+        let to_mini = |x: f32, y: f32| {
+            egui::pos2(
+                rect.left() + (x / image_width as f32) * rect.width(),
+                rect.top() + (y / image_height as f32) * rect.height(),
+            )
+        };
+        let view_rect = Rect::from_min_max(
+            to_mini(view_left, view_top),
+            to_mini(view_left + view_w, view_top + view_h),
+        )
+        .intersect(rect);
+        if view_rect.is_positive() {
+            // 视口框用高饱和暖色，并先叠一圈深色描边打底，灰度图明暗区域都能看清
+            painter.rect_filled(view_rect, 0.0, Color32::from_white_alpha(24));
+            painter.rect_stroke(
+                view_rect,
+                0.0,
+                egui::Stroke::new(3.5, Color32::from_black_alpha(170)),
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                view_rect,
+                0.0,
+                egui::Stroke::new(1.5, Color32::from_rgb(255, 170, 32)),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
 
     #[doc = "绘制灰度位图的状态信息覆盖层。"]
@@ -676,6 +838,7 @@ impl BesApp {
         viewport: Rect,
         image_width: u64,
         image_height: u64,
+        bottom_inset: f32,
     ) {
         let info = format!(
             "{} × {} px  |  {:.1}×  |  滚轮缩放  |  拖拽平移  |  R 重置  |  F 适配视口",
@@ -690,7 +853,8 @@ impl BesApp {
             padding.top as f32 + padding.bottom as f32,
         );
         let info_rect = Rect::from_min_size(
-            viewport.right_bottom() - Vec2::new(info_size.x + 8.0, info_size.y + 8.0),
+            viewport.right_bottom()
+                - Vec2::new(info_size.x + 8.0, info_size.y + 8.0 + bottom_inset),
             info_size,
         );
         ui.painter()
@@ -1136,6 +1300,68 @@ pub(super) fn grayscale_sample_stride(zoom: f32) -> usize {
     (1.0 / zoom.max(0.0001)).ceil().max(1.0) as usize
 }
 
+#[doc = "计算采样窗口（视口四周留出余量并裁剪到图像内），返回 (列起点, 行起点, 列数, 行数)。"]
+pub(super) fn grayscale_sample_window(
+    image_width: usize,
+    image_height: usize,
+    view_left: f32,
+    view_top: f32,
+    view_width_px: f32,
+    view_height_px: f32,
+) -> Option<(usize, usize, usize, usize)> {
+    let margin_x = view_width_px.max(0.0) * GRAYSCALE_SAMPLE_MARGIN;
+    let margin_y = view_height_px.max(0.0) * GRAYSCALE_SAMPLE_MARGIN;
+    let col_start = (view_left - margin_x).floor().max(0.0) as usize;
+    let row_start = (view_top - margin_y).floor().max(0.0) as usize;
+    let col_end = ((view_left + view_width_px + margin_x).ceil().max(0.0) as usize).min(image_width);
+    let row_end =
+        ((view_top + view_height_px + margin_y).ceil().max(0.0) as usize).min(image_height);
+    if col_end <= col_start || row_end <= row_start {
+        return None;
+    }
+    Some((col_start, row_start, col_end - col_start, row_end - row_start))
+}
+
+#[doc = "鹰眼图相对原图的比例，等比缩放到最大尺寸以内。"]
+fn grayscale_overview_scale(image_width: u64, image_height: u64) -> f32 {
+    (GRAYSCALE_OVERVIEW_MAX_WIDTH / image_width.max(1) as f32)
+        .min(GRAYSCALE_OVERVIEW_MAX_HEIGHT / image_height.max(1) as f32)
+        .min(1.0)
+}
+
+#[doc = "鹰眼图纹理每个像素覆盖的原图像素数。"]
+fn grayscale_overview_stride(image_width: u64, image_height: u64) -> usize {
+    (1.0 / grayscale_overview_scale(image_width, image_height).max(0.0001))
+        .ceil()
+        .max(1.0) as usize
+}
+
+#[doc = "计算鹰眼图在视口右下角的矩形；视口放不下时返回 None。"]
+pub(super) fn grayscale_overview_rect(
+    viewport: Rect,
+    image_width: u64,
+    image_height: u64,
+) -> Option<Rect> {
+    let scale = grayscale_overview_scale(image_width, image_height);
+    let size = Vec2::new(
+        (image_width as f32 * scale).max(1.0),
+        (image_height as f32 * scale).max(1.0),
+    );
+    if viewport.width() < size.x + 2.0 * GRAYSCALE_OVERVIEW_MARGIN
+        || viewport.height() < size.y + 2.0 * GRAYSCALE_OVERVIEW_MARGIN
+    {
+        return None;
+    }
+    Some(Rect::from_min_size(
+        viewport.right_bottom()
+            - Vec2::new(
+                size.x + GRAYSCALE_OVERVIEW_MARGIN,
+                size.y + GRAYSCALE_OVERVIEW_MARGIN,
+            ),
+        size,
+    ))
+}
+
 #[doc = "限制平移量：图像比视口小时居中显示，否则让图像始终铺满视口。"]
 pub(super) fn clamp_grayscale_pan(pan: f32, image_size: f32, view_size: f32) -> f32 {
     if image_size <= view_size {
@@ -1166,6 +1392,67 @@ fn read_grayscale_bytes(
     document
         .read(ByteRange::new(byte_start, byte_end - byte_start))
         .ok()
+}
+
+#[doc = "把图像窗口按 stride 降采样成反色灰度像素（0 原始值 → 白纸，max → 黑墨）。"]
+#[allow(clippy::too_many_arguments)]
+fn sample_grayscale_pixels(
+    document: &BinaryDocument,
+    bpp: usize,
+    image_width: u64,
+    max_val: u32,
+    start_col: usize,
+    start_row: usize,
+    width: usize,
+    height: usize,
+    stride: usize,
+) -> Vec<Color32> {
+    let total_bits = document.len() as u128 * 8;
+    let tx_count = width.div_ceil(stride);
+    let ty_count = height.div_ceil(stride);
+    let mut pixels = vec![Color32::BLACK; tx_count * ty_count];
+    // 每个纹理行块只读取块内被采样到的若干行，避免把整块（最多 stride 行）都读一遍
+    let mut sums = vec![0u32; tx_count];
+    let mut counts = vec![0u32; tx_count];
+
+    for ty in 0..ty_count {
+        let row_start = start_row + ty * stride;
+        let row_end = (row_start + stride).min(start_row + height);
+        let sample_rows = (row_end - row_start).min(GRAYSCALE_BLOCK_SAMPLES);
+        sums.fill(0);
+        counts.fill(0);
+        for sample in 0..sample_rows {
+            // 取块内均匀分布的行，避免只取块首导致细笔画丢失
+            let row = row_start + (2 * sample + 1) * (row_end - row_start) / (2 * sample_rows);
+            let row_bit_start = grayscale_pixel_bit(row, start_col, image_width, bpp);
+            let row_bit_end = grayscale_pixel_bit(row, start_col + width, image_width, bpp)
+                .min(total_bits);
+            let Some(data) = read_grayscale_bytes(document, row_bit_start, row_bit_end) else {
+                continue;
+            };
+            for tx in 0..tx_count {
+                let col_start = start_col + tx * stride;
+                let col_end = (col_start + stride).min(start_col + width);
+                sums[tx] += u32::from(grayscale_block_gray(
+                    &data,
+                    row_bit_start,
+                    image_width,
+                    bpp,
+                    max_val,
+                    row,
+                    row + 1,
+                    col_start,
+                    col_end,
+                ));
+                counts[tx] += 1;
+            }
+        }
+        for tx in 0..tx_count {
+            let gray = sums[tx].checked_div(counts[tx]).unwrap_or(0) as u8;
+            pixels[ty * tx_count + tx] = Color32::from_gray(255 - gray);
+        }
+    }
+    pixels
 }
 
 #[doc = "计算一块原图像素降采样后的平均灰度，块内每个方向最多取 GRAYSCALE_BLOCK_SAMPLES 个样本。"]
@@ -1209,6 +1496,10 @@ pub(super) fn grayscale_block_gray(
 
 #[doc = "从已读入的数据中解码指定 bit 偏移处的 bpp 位样本，映射到 0-255 灰度值。"]
 pub(super) fn decode_grayscale_sample(data: &[u8], bit_offset: u128, bpp: usize, max_val: u32) -> u8 {
+    // 8 位灰度是最常用的参数组合，像素总是字节对齐，直接取字节，省掉逐位拼接
+    if bpp == 8 && max_val == 255 {
+        return data.get((bit_offset / 8) as usize).copied().unwrap_or(0);
+    }
     let byte_start = (bit_offset / 8) as usize;
     let bit_in_byte = (bit_offset % 8) as usize;
     let Some(&first_byte) = data.get(byte_start) else {

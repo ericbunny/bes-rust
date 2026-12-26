@@ -848,7 +848,8 @@ impl BesApp {
         );
         let font_id = FontId::monospace(11.0);
         let fallback = ui.visuals().text_color();
-        let galley = ui.painter().layout_no_wrap(info, font_id, Color32::TRANSPARENT);
+        // 用 PLACEHOLDER 排版，再由 galley 的 fallback_color 着色；TRANSPARENT 会被原样保留导致文字不可见
+        let galley = ui.painter().layout_no_wrap(info, font_id, Color32::PLACEHOLDER);
         let padding = egui::Margin::symmetric(8, 4);
         let info_size = galley.size() + Vec2::new(
             padding.left as f32 + padding.right as f32,
